@@ -69,9 +69,19 @@ def torque_soft_limits(
     return (effort - soft_limit * limits).clamp_min(0.0).sum(dim=-1)
 
 
-def basic_agility(env) -> torch.Tensor:
+def basic_agility(env, max_speed: float = 4.5) -> torch.Tensor:
     return agility_reward(env.scene['robot'].data.root_lin_vel_b[:, 0],
-                          env.command_manager.get_command('goal')[:, :2])
+                          env.command_manager.get_command('goal')[:, :2],
+                          max_speed=max_speed)
+
+
+def goal_velocity_agility(env) -> torch.Tensor:
+    from .observations import heading_linear_velocity
+    from .reward_math import goal_projected_agility_reward
+    return goal_projected_agility_reward(
+        heading_linear_velocity(env)[:, :2],
+        env.command_manager.get_command('goal')[:, :2],
+    )
 
 
 def basic_failure(env) -> torch.Tensor:

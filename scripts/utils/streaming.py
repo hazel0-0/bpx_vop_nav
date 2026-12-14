@@ -52,7 +52,8 @@ def launch(host, port, project=PROJECT):
     """Create the session without a shell/setsid fork changing the tracked PID."""
     project = Path(project).resolve()
     worker = subprocess.Popen(['ssh', '-o', 'ControlPath=none', '-o', 'ExitOnForwardFailure=yes',
-        '-o', 'ConnectTimeout=10', '-N', '-L', f'{port}:localhost:{port}', host], cwd=project,
+        '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3',
+        '-o', 'TCPKeepAlive=yes', '-N', '-L', f'{port}:localhost:{port}', host], cwd=project,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True, close_fds=True)
     try:
@@ -72,6 +73,7 @@ def launch(host, port, project=PROJECT):
 
 def managed_tunnels(port, project):
     options = ['-o', 'ControlPath=none', '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=10',
+               '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3', '-o', 'TCPKeepAlive=yes',
                '-N', '-L', f'{port}:localhost:{port}']
     for proc in Path('/proc').iterdir():
         if not proc.name.isdigit():

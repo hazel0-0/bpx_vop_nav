@@ -14,20 +14,31 @@ import time
 PROJECT = Path(__file__).resolve().parents[2]
 LIBC = ctypes.CDLL(None, use_errno=True)
 KINDS = ('train', 'collect', 'train_vop', 'compare', 'play', 'evaluate')
+SYS_PIDFD_SEND_SIGNAL = 424
+SYS_PIDFD_OPEN = 434
+
+
+def _pidfd_syscall(number, *arguments):
+    LIBC.syscall.restype = ctypes.c_long
+    result = LIBC.syscall(ctypes.c_long(number), *arguments)
+    if result < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return result
 
 
 def pidfd_open(pid):
-    handle = LIBC.pidfd_open(pid, 0)
-    if handle < 0:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error))
-    return handle
+    if hasattr(os, 'pidfd_open'):
+        return os.pidfd_open(pid, 0)
+    return _pidfd_syscall(SYS_PIDFD_OPEN, ctypes.c_int(pid), ctypes.c_uint(0))
 
 
 def pidfd_signal(handle, sig):
-    if LIBC.pidfd_send_signal(handle, sig, None, 0) < 0:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error))
+    if hasattr(signal, 'pidfd_send_signal'):
+        signal.pidfd_send_signal(handle, sig, None, 0)
+        return
+    _pidfd_syscall(SYS_PIDFD_SEND_SIGNAL, ctypes.c_int(handle), ctypes.c_int(sig),
+                   ctypes.c_void_p(), ctypes.c_uint(0))
 
 
 def task_processes(kind, project=PROJECT):
@@ -93,7 +104,7 @@ def stop_task_processes(kind, project=PROJECT, timeout=10.0, kill_timeout=5.0):
                         run_dir = argv[argv.index(flag) + 1]
                 if run_dir:
                     directory = (Path(project) / run_dir).resolve()
-                    if directory.is_relative_to(Path(project).resolve()) and directory.is_dir():
+                    if directory.is_relative_to(allowed_run_root(kind, project)) and directory.is_dir():
                         # Persist the request while native scene initialization delays signal handling.
                         (directory / 'stop_requested.json').write_text(json.dumps({'pid': pid}))
         for handle in handles.values():
@@ -173,6 +184,12 @@ def record_path(kind, project=PROJECT):
     return Path(project) / '.ops' / (kind + '.json')
 
 
+def allowed_run_root(kind, project=PROJECT):
+    if kind == 'collect' and os.environ.get('BPX_DATA_ROOT'):
+        return Path(os.environ['BPX_DATA_ROOT']).expanduser().resolve()
+    return Path(project).resolve()
+
+
 def latest_log(kind, project=PROJECT):
     project = Path(project).resolve()
     candidates = list((project / 'logs').rglob(kind + '.log'))
@@ -182,7 +199,11 @@ def latest_log(kind, project=PROJECT):
             candidates.append(Path(json.loads(marker.read_text())['log_file']))
         except (ValueError, KeyError):
             pass
-    candidates = [p for p in candidates if p.is_file() and p.resolve().is_relative_to(project)]
+    roots = [project]
+    if kind == 'collect' and os.environ.get('BPX_DATA_ROOT'):
+        roots.append(Path(os.environ['BPX_DATA_ROOT']).expanduser().resolve())
+    candidates = [p for p in candidates if p.is_file()
+                  and any(p.resolve().is_relative_to(root) for root in roots)]
     return max(candidates, key=lambda p: p.stat().st_mtime_ns, default=None)
 
 
@@ -204,8 +225,9 @@ def launch(kind, arguments):
         if vop != bool(args.vop_checkpoint):
             raise ValueError('VOP-Nav needs vop_checkpoint; BasicNav must leave it empty')
     run = args.run_dir
-    if not run.is_relative_to(PROJECT) or run == PROJECT:
-        raise ValueError('Run folder must be inside this project')
+    allowed_root = allowed_run_root(kind)
+    if not run.is_relative_to(allowed_root) or run == allowed_root:
+        raise ValueError(f'Run folder must be inside {allowed_root}')
     ops = PROJECT / '.ops'
     ops.mkdir(exist_ok=True)
     with (ops / (kind + '.lock')).open('a') as lock:
@@ -261,6 +283,7 @@ def status():
                 run = Path(data['run_dir'])
                 elapsed = max(0, int(time.time()-data['started']))
                 print(f'  PID: {pid} | Time used: {elapsed//3600:02d}:{elapsed//60%60:02d}:{elapsed%60:02d}')
+                print(f'  Run folder: {run}')
                 state = run / ('train_state.json' if kind == 'train' else 'state.json')
                 if state.is_file():
                     value = json.loads(state.read_text())

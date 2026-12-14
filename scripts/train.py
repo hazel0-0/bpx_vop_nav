@@ -10,7 +10,7 @@ exit_code = 0
 try:
     env, wrapper, config, run = create_env(args)
     try:
-        runner = load_runner(wrapper, config, run, args.checkpoint)
+        runner = load_runner(wrapper, config, run, args.checkpoint, getattr(args, 'init_from_basicnav', None))
         learn(runner, env, wrapper, config, run, args, app)
         if runner.writer:
             runner.writer.flush()

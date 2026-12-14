@@ -29,7 +29,40 @@ def _loader(dataset, config, shuffle):
                       generator=torch.Generator().manual_seed(config.seed)), sampler
 
 
-def run_epoch(model, loader, device, alpha=.2, optimizer=None, progress=None, check_stop=None):
+def augment_equivariant_batch(history, target, shifts=None, flips=None):
+    """Apply exact 80x dihedral (40 circular 9-deg rotations x 2 mirror flips) augmentation.
+
+    Both the 40-ray LiDAR grid and 360-direction VO grid start at -pi with step 2pi/N:
+      - Rotation by +k * 9 deg: lidar_new[i] = lidar_old[(i - k) % 40],
+        vo_new[j] = vo_old[(j - 9*k) % 360].
+      - Mirror across forward axis (theta -> -theta mod 2pi): idx -> (-idx) % N
+        (keeps -pi at 0 and 0 at N//2 fixed; swaps +/-theta exactly).
+    """
+    batch_size = history.shape[0]
+    device = history.device
+    if shifts is None:
+        shifts = torch.randint(0, 40, (batch_size,), device=device)
+    else:
+        shifts = torch.as_tensor(shifts, dtype=torch.long, device=device)
+    if flips is None:
+        flips = torch.randint(0, 2, (batch_size,), device=device, dtype=torch.bool)
+    else:
+        flips = torch.as_tensor(flips, dtype=torch.bool, device=device)
+
+    base_l = torch.arange(40, device=device)[None, :]
+    base_v = torch.arange(360, device=device)[None, :]
+    l_rot = (base_l - shifts[:, None]) % 40
+    v_rot = (base_v - 9 * shifts[:, None]) % 360
+    l_idx = torch.where(flips[:, None], (-l_rot) % 40, l_rot)
+    v_idx = torch.where(flips[:, None], (-v_rot) % 360, v_rot)
+
+    history_aug = history.gather(2, l_idx[:, None, :].expand(-1, history.shape[1], -1))
+    target_aug = target.gather(1, v_idx[:, :, None].expand(-1, -1, target.shape[2]))
+    return history_aug, target_aug
+
+
+def run_epoch(model, loader, device, alpha=.2, optimizer=None, progress=None, check_stop=None,
+              unsafe_weight=1.0, empty_weight=0.0, augment_equivariant=False):
     training = optimizer is not None
     model.train(training)
     totals, samples = {}, 0
@@ -40,8 +73,11 @@ def run_epoch(model, loader, device, alpha=.2, optimizer=None, progress=None, ch
             if check_stop:
                 check_stop()
             history, target = history.to(device, non_blocking=True), target.to(device, non_blocking=True)
-            prediction = model(history)
-            loss, _ = vop_loss(prediction, target, alpha)
+            if training and augment_equivariant:
+                history, target = augment_equivariant_batch(history, target)
+            prediction, nonempty_logit = model.forward_with_logits(history)
+            loss, _ = vop_loss(prediction, target, alpha, unsafe_weight=unsafe_weight,
+                               nonempty_logit=nonempty_logit, empty_weight=empty_weight)
             if not torch.isfinite(loss):
                 raise FloatingPointError('nonfinite VOP loss')
             if training:
@@ -49,7 +85,11 @@ def run_epoch(model, loader, device, alpha=.2, optimizer=None, progress=None, ch
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
                 optimizer.step()
-            metrics = batch_metrics(prediction.detach(), target, alpha)
+            metrics = batch_metrics(
+                prediction.detach(), target, alpha, unsafe_weight=unsafe_weight,
+                nonempty_logit=nonempty_logit.detach() if nonempty_logit is not None else None,
+                empty_weight=empty_weight,
+            )
             count = len(history)
             samples += count
             for name, value in metrics.items():
@@ -82,6 +122,8 @@ def train(dataset, run_dir, config=None, model_config=None, check_stop=None):
         raise FileExistsError('Run folder must be new or empty')
     model = VOPNet(model_config).to(config.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay)
+    scheduler = (torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config.epochs, eta_min=config.learning_rate * 0.01)
+                 if config.lr_schedule == 'cosine' else None)
     start, best = 0, math.inf
     writer = None
     if config.tensorboard:
@@ -112,9 +154,14 @@ def train(dataset, run_dir, config=None, model_config=None, check_stop=None):
             epoch_started = time.monotonic()
             sampler.epoch = epoch - 1
             _atomic_json(run_dir / 'state.json', dict(status='training', epoch=epoch, epochs=config.epochs))
-            training = run_epoch(model, train_loader, config.device, config.alpha, optimizer, report('train'), check_stop)
+            training = run_epoch(model, train_loader, config.device, config.alpha, optimizer, report('train'), check_stop,
+                                 unsafe_weight=config.unsafe_weight, empty_weight=config.empty_weight,
+                                 augment_equivariant=config.augment_equivariant)
+            if scheduler is not None:
+                scheduler.step()
             _atomic_json(run_dir / 'state.json', dict(status='validating', epoch=epoch, epochs=config.epochs))
-            validation = run_epoch(model, val_loader, config.device, config.alpha, progress=report('val'), check_stop=check_stop)
+            validation = run_epoch(model, val_loader, config.device, config.alpha, progress=report('val'), check_stop=check_stop,
+                                   unsafe_weight=config.unsafe_weight, empty_weight=config.empty_weight)
             if check_stop:
                 check_stop()
             if not all(math.isfinite(x) for row in (training, validation) for x in row.values()):
@@ -165,7 +212,8 @@ def main():
         dataset = dataset / 'prepared'
     maximum = json.loads((dataset / 'manifest.json').read_text())['label_config']['maximum_speed_mps']
     config = TrainConfig(**{name: getattr(args, name) for name in TrainConfig.__dataclass_fields__})
-    model_config = ModelConfig(channels=args.channels, hidden=args.hidden, maximum=maximum)
+    model_config = ModelConfig(channels=args.channels, hidden=args.hidden, maximum=maximum,
+                               allow_empty=getattr(args, 'allow_empty', False))
     stopping = False
 
     def request_stop(signum, frame):

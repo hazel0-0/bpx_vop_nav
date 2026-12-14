@@ -96,7 +96,7 @@ class SceneCfg(InteractiveSceneCfg):
             channels=1,
             vertical_fov_range=(0., 0.),
             horizontal_fov_range=(-180., 180.),
-            horizontal_res=9.,
+            horizontal_res=8.9,
         ),
         mesh_prim_paths=['/World/ground'],
     )

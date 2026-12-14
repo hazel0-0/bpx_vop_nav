@@ -53,8 +53,8 @@ _project_task_completion() {
     fi
     case "$previous" in
         --task)
-            local tasks='Unitree-Go2-VOP-BasicNav Unitree-Go2-VOP-Nav'
-            [[ "$command" == play ]] && tasks='Unitree-Go2-VOP-BasicNav-Play Unitree-Go2-VOP-Nav-Play'
+            local tasks='BPX-VOP-BasicNav BPX-VOP-Nav Unitree-Go2-VOP-BasicNav Unitree-Go2-VOP-Nav'
+            [[ "$command" == play ]] && tasks='BPX-VOP-BasicNav-Play BPX-VOP-Nav-Play Unitree-Go2-VOP-BasicNav-Play Unitree-Go2-VOP-Nav-Play'
             COMPREPLY=( $(compgen -W "$tasks" -- "$current") ); return;;
         --scenario|--scenarios)
             COMPREPLY=( $(compgen -W 'Training Forest Office Square Slow' -- "$current") ); return;;

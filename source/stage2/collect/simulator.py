@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -17,8 +18,9 @@ from .data import check_block, validate_dataset
 def read_policy_config(checkpoint):
     checkpoint = Path(checkpoint).expanduser().resolve(strict=True)
     config = json.loads((checkpoint.parent / 'config.json').read_text())
-    if config['arguments']['task'] != 'Unitree-Go2-VOP-BasicNav':
-        raise ValueError('Collection requires a BasicNav PPO checkpoint')
+    task = config['arguments']['task']
+    if not (task.startswith('BPX-VOP-BasicNav') or task == 'Unitree-Go2-VOP-BasicNav'):
+        raise ValueError(f'Collection requires a BasicNav PPO checkpoint, got: {task}')
     return config
 
 
@@ -35,14 +37,16 @@ def validate_policy_config(training, cfg):
         if json.dumps(left, sort_keys=True) != json.dumps(right, sort_keys=True):
             raise ValueError(f'Checkpoint input/action mismatch: {label}: {left!r} != {right!r}')
 
-    for sensor_name, class_name, fields in (
-        ('ray_caster', 'MultiMeshRayCasterCamera',
+    for sensor_name, allowed_classes, fields in (
+        ('ray_caster', ('MultiMeshRayCasterCamera',),
          ('ray_alignment', 'max_distance', 'offset', 'pattern_cfg', 'data_types', 'depth_clipping_behavior')),
-        ('lidar', 'MultiMeshRayCaster', ('ray_alignment', 'max_distance', 'offset', 'pattern_cfg')),
+        ('lidar', ('BpxHorizontalMultiMeshRayCaster', 'MultiMeshRayCaster'),
+         ('ray_alignment', 'max_distance', 'offset', 'pattern_cfg')),
     ):
         saved, current = expected['scene'][sensor_name], actual['scene'][sensor_name]
-        if _name(saved['class_type']) != class_name:
-            raise ValueError(f'{sensor_name} requires native {class_name}; legacy sensors are unsupported')
+        if _name(saved['class_type']) not in allowed_classes:
+            raise ValueError(f'{sensor_name} requires one of {allowed_classes}; got {_name(saved["class_type"])}')
+        same(f'{sensor_name}.class_type', _name(saved['class_type']), _name(current['class_type']))
         for field in fields:
             left, right = saved[field], current[field]
             if field == 'pattern_cfg':
@@ -72,7 +76,9 @@ def validate_policy_config(training, cfg):
                 else:
                     same(f'{group}.{term}.{parameter}', value, other)
 
-    saved, current = expected['actions']['joint_position'], actual['actions']['joint_position']
+    saved_actions, current_actions = expected['actions'], actual['actions']
+    same('action.terms', list(saved_actions), list(current_actions))
+    saved, current = saved_actions['joint_position'], current_actions['joint_position']
     same('action.class_type', _name(saved['class_type']), _name(current['class_type']))
     for field in ('asset_name', 'joint_names', 'preserve_order', 'scale', 'use_default_offset', 'clip'):
         same(f'action.{field}', saved[field], current[field])
@@ -155,19 +161,30 @@ def main():
         signal.signal(signal.SIGTERM, request_stop)
         signal.signal(signal.SIGINT, request_stop)
         check_stop()
+        import importlib
+        import gymnasium as gym
         import numpy as np
         import torch
         from isaaclab.managers import SceneEntityCfg
+        import envs  # register gym tasks
+        from envs.bpx.nav_env_cfg import BPX_COLLISION_PROXY_RADIUS_M, UP_LIDAR
         from envs.go2.nav_env import Go2NavigationEnv
-        from envs.go2.nav_env_cfg import Go2EnvCfg
         from assets.mdp.scene import obstacle_state
-        from assets.mdp.observations import lidar_ranges
         from loco_rl.env.wrapper import NavigationVecEnvWrapper
 
         torch.set_num_threads(4)
         torch.manual_seed(args.seed)
         np.random.seed(args.seed)
-        cfg = Go2EnvCfg()
+        task = training['arguments']['task']
+        spec = gym.spec(task)
+        mod_name, cls_name = spec.kwargs['env_cfg_entry_point'].split(':')
+        cfg = getattr(importlib.import_module(mod_name), cls_name)()
+        lidar_ranges = cfg.observations.policy.lidar.func
+        is_torso = _name(lidar_ranges) == 'bpx_lidar_ranges_torso'
+        lid_q = cfg.scene.lidar.offset.rot
+        lidar_pitch_deg = round(math.degrees(2.0 * math.atan2(lid_q[2], lid_q[0])), 2)
+        cam_q = cfg.scene.ray_caster.offset.rot
+        cam_pitch_deg = round(math.degrees(2.0 * math.atan2(cam_q[2], cam_q[0])), 2)
         cfg.rewards = {}
         cfg.curriculum = None
         cfg.scene.num_envs = args.num_envs
@@ -212,43 +229,59 @@ def main():
                     scene._write(index, ids)
                 pose = robot.data.root_state_w[:, :7].clone()
                 pose[:, :3] = env.scene.env_origins + torch.tensor([-4., 0., .4], device=env.device)
-                pose[:, 3:] = torch.tensor([2 ** -.5, 0., 0., 2 ** -.5], device=env.device)
+                from isaaclab.utils.math import quat_from_euler_xyz
+                pose[:, 3:] = quat_from_euler_xyz(
+                    torch.full((args.num_envs,), .08, device=env.device),
+                    torch.full((args.num_envs,), -.1, device=env.device),
+                    torch.full((args.num_envs,), math.pi / 2, device=env.device))
                 robot.write_root_pose_to_sim(pose)
                 robot.write_root_velocity_to_sim(torch.zeros(args.num_envs, 6, device=env.device))
                 env.scene.write_data_to_sim()
                 env.sim.forward()
                 scan.update(env.step_dt, force_recompute=True)
                 ranges = (scan.data.ray_hits_w - scan._ray_starts_w).norm(dim=-1)
-                # Use actual world rays: native yaw-mode direction handling varies by SDK.
                 center = env.scene.env_origins[:, :2] + scene.positions[:, 0]
                 delta = center[:, None] - scan._ray_starts_w[..., :2]
                 directions = scan._ray_directions_w
                 torch.testing.assert_close(directions.norm(dim=-1),
                     torch.ones_like(ranges), atol=1e-6, rtol=0.)
                 torch.testing.assert_close(directions[..., 2],
-                    torch.zeros_like(ranges), atol=1e-6, rtol=0.)
-                projection = (delta * directions[..., :2]).sum(-1)
+                    torch.zeros_like(ranges), atol=2e-4, rtol=0.)
+                horizontal_scale = directions[..., :2].norm(dim=-1)
+                horizontal_directions = directions[..., :2] / horizontal_scale[..., None].clamp_min(1e-12)
+                projection = (delta * horizontal_directions).sum(-1)
                 ray_index = projection.argmax(-1, keepdim=True)
                 along = projection.gather(1, ray_index).squeeze(1)
                 discriminant = along.square() - delta.square().sum(-1).gather(1, ray_index).squeeze(1) + scene.radii[0].square()
                 assert (discriminant >= 0.).all() and (along > 0.).all()
                 expected = along - discriminant.sqrt()
-                measured = ranges.gather(1, ray_index).squeeze(1)
+                measured = (ranges * horizontal_scale).gather(1, ray_index).squeeze(1)
                 torch.testing.assert_close(measured, expected, atol=.06, rtol=0.)
+                policy_scan = lidar_ranges(env, SceneEntityCfg('lidar'))
+                expected_policy = (center - robot.data.root_pos_w[:, :2]).norm(dim=-1) - scene.radii[0] if is_torso else expected
+                torch.testing.assert_close(policy_scan[:, 20], expected_policy, atol=.06, rtol=0.)
                 geometry = dict(passed=True, yaw_degrees=90, ray_index=cpu(ray_index[:, 0]).tolist(),
-                                front_cylinder_range_m=cpu(measured).tolist())
+                                expected_front_cylinder_range_m=cpu(expected).tolist(),
+                                expected_policy_range_m=cpu(expected_policy).tolist(),
+                                measured_projected_range_m=cpu(measured).tolist(),
+                                heading_bin_zero_range_m=cpu(policy_scan[:, 20]).tolist(),
+                                is_torso_reprojected=is_torso,
+                                mount_pitch_degrees=lidar_pitch_deg,
+                                roll_pitch_test_radians=[.08, -.1],
+                                world_ray_vertical_component=[float(directions[..., 2].min()),
+                                                              float(directions[..., 2].max())])
                 write_json(args.run_dir / 'geometry_check.json', geometry)
                 wrapper.reset()
                 check_stop()
 
-            manifest = dict(schema_version=1, requested_files=args.files, num_envs=args.num_envs,
+            manifest = dict(schema_version=2, data_format_version=2, requested_files=args.files, num_envs=args.num_envs,
                 steps_per_file=args.steps_per_file, control_dt_s=env.step_dt, seed=args.seed,
                 checkpoint=str(args.checkpoint), checkpoint_sha256=checkpoint_hash, iteration=iteration,
                 policy_mode='deterministic_frozen_actor; original observation corruption retained',
                 policy_depth=f'native pinhole camera, {DEPTH_SHAPE[0]}x{DEPTH_SHAPE[1]}, optical-axis Z depth in metres',
-                policy_lidar='native single-frame 40-ray yaw-mode policy sensor',
-                lidar='same lidar sensor as policy; actual ray-origin Euclidean ranges',
-                lidar_direction_reference='per-frame world directions recorded in lidar_directions_w; no assumed body-frame angles',
+                policy_lidar='simulated 40-ray horizontal scan from the calibrated LiDAR origin; mount pitch is compensated before ray casting',
+                lidar='ray origins use the full calibrated sensor pose; horizontal ray endpoints are projected into heading-frame XY',
+                lidar_direction_reference='world directions follow yaw only while the ray origin follows full base attitude; BasicNav and VOP resample in each frame heading',
                 lidar_range_m=[.12, 6.], quaternion_order='wxyz',
                 obstacle_positions='environment-local XY; add env_origins_w for world coordinates',
                 obstacle_velocities='world-axis absolute planar velocities, m/s',
@@ -256,7 +289,17 @@ def main():
                 obstacle_orientation_wxyz=[1., 0., 0., 0.],
                 joint_names=robot.joint_names,
                 action_joint_names=list(cfg.actions.joint_position.joint_names),
-                action_scale=.25, robot_collision_proxy_radius_m=.35,
+                action_scale=.25,
+                action_semantics='12 joint position offsets; target = default_joint_pos + 0.25 * action',
+                robot_collision_proxy_radius_m=BPX_COLLISION_PROXY_RADIUS_M,
+                lidar_mount_pitch_compensation_deg=lidar_pitch_deg,
+                sensor_extrinsics={
+                    'convention': 'T_base_sensor maps sensor-frame points into the torso/base frame',
+                    'T_base_up_lidar': {'xyz_m': [.255, 0., .075], 'rpy_deg': [0., lidar_pitch_deg, 0.]},
+                    'T_base_up_imu': {'xyz_m': [.2824, .0233, .0387], 'rpy_deg': [0., 23., 0.]},
+                    'T_base_realsense': {'xyz_m': [.26, 0., .015], 'rpy_deg': [0., cam_pitch_deg, 0.]},
+                },
+                bottom_imu_source='simulated BPX torso state; up_imu installation transform is recorded separately',
                 source_sha256={str(path.relative_to(Path(__file__).resolve().parents[3])):
                     hashlib.sha256(path.read_bytes()).hexdigest()
                     for base in ('source', 'scripts')
@@ -308,6 +351,7 @@ def main():
                         lidar_hit_valid=cpu(torch.isfinite(hit).all(-1) & (distances <= 6.)),
                         lidar_origin_w=cpu(scan._ray_starts_w[:, 0]),
                         lidar_directions_w=cpu(scan._ray_directions_w),
+                        lidar_parent_quat_w=cpu(scan.data.quat_w),
                         policy_lidar_ranges=cpu(policy_scan), robot_root_state_w=cpu(robot.data.root_state_w),
                         joint_positions=cpu(robot.data.joint_pos), joint_velocities=cpu(robot.data.joint_vel),
                         goal_position_w=cpu(env.command_manager.get_term('goal').target_pos_w), actions=cpu(actions),

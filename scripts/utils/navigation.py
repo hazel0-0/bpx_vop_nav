@@ -14,7 +14,7 @@ def parse_arguments(kind, argv=None):
     import argparse
     import os
     parser = argparse.ArgumentParser(description=f'Run navigation {kind} with native Python configuration')
-    parser.add_argument('--task', default='Unitree-Go2-VOP-BasicNav' + ('-Play' if kind == 'play' else ''))
+    parser.add_argument('--task', default='BPX-VOP-BasicNav' + ('-Play' if kind == 'play' else ''))
     parser.add_argument('--checkpoint', type=Path, required=kind != 'train')
     parser.add_argument('--vop_checkpoint', type=Path)
     parser.add_argument('--num_envs', type=int, default=4 if kind == 'evaluate' else None)
@@ -29,6 +29,10 @@ def parse_arguments(kind, argv=None):
         parser.add_argument('--deadline')
         parser.add_argument('--chunk_iterations', type=int, default=25)
         parser.add_argument('--low_memory', action='store_true')
+        parser.add_argument('--visualize', action='store_true',
+                            help='Stream the training arena, start/goal markers, and live episode HUD')
+        parser.add_argument('--init_from_basicnav', type=Path,
+                            help='Warm-start VOP-Nav shared perception/locomotion branches from a BasicNav checkpoint')
     else:
         parser.add_argument('--memory_reserve_gib', type=float, default=4.)
         if kind == 'play':
@@ -41,7 +45,24 @@ def parse_arguments(kind, argv=None):
             parser.add_argument('--seeds', nargs='+', type=int, default=[123,456])
             parser.add_argument('--episodes_per_env', type=int, default=2)
     args = parser.parse_args(argv)
-    tasks = ('Unitree-Go2-VOP-BasicNav','Unitree-Go2-VOP-Nav')
+    tasks = (
+        'BPX-VOP-BasicNav',
+        'BPX-VOP-BasicNav-Torso',
+        'BPX-VOP-BasicNav-Lidar0',
+        'BPX-VOP-BasicNav-Cam10',
+        'BPX-VOP-BasicNav-BpxRew',
+        'BPX-VOP-BasicNav-Cam10BpxRew',
+        'BPX-VOP-BasicNav-Agil25',
+        'BPX-VOP-BasicNav-TorsoCam10',
+        'BPX-VOP-BasicNav-TorsoLidar0Cam10',
+        'BPX-VOP-BasicNav-TorsoLidar0Cam10Agil25',
+        'BPX-VOP-Nav',
+        'BPX-VOP-Nav-V2',
+        'BPX-VOP-Nav-V3',
+        'BPX-VOP-Nav-V4',
+        'Unitree-Go2-VOP-BasicNav',
+        'Unitree-Go2-VOP-Nav',
+    )
     allowed = tuple(task + '-Play' for task in tasks) if kind == 'play' else tasks
     if args.task not in allowed:
         parser.error('task must be one of: ' + ', '.join(allowed))
@@ -55,8 +76,8 @@ def parse_arguments(kind, argv=None):
         parser.error('seed must be in [0, 2**32)')
     if any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-' for c in args.name):
         parser.error('name can only contain English letters, numbers, _ and -')
-    for field in ('checkpoint','vop_checkpoint','run_dir'):
-        value = getattr(args, field)
+    for field in ('checkpoint', 'vop_checkpoint', 'run_dir', 'init_from_basicnav'):
+        value = getattr(args, field, None)
         if value is None:
             continue
         value = value.expanduser()
@@ -79,6 +100,11 @@ def parse_arguments(kind, argv=None):
         local = os.environ.get('RUN_MODE','local') == 'local'
         args.headless, args.livestream = not local, 0 if local else 2
         if not local and os.environ.get('REMOTE_STREAM_IP'):
+            args.kit_args += (' --/app/livestream/publicEndpointAddress=' + os.environ['REMOTE_STREAM_IP']
+                              + ' --/app/livestream/port=' + os.environ.get('LIVESTREAM_PORT','49100'))
+    if kind == 'train':
+        args.headless, args.livestream = True, 2 if args.visualize else 0
+        if args.visualize and os.environ.get('RUN_MODE','local') != 'local' and os.environ.get('REMOTE_STREAM_IP'):
             args.kit_args += (' --/app/livestream/publicEndpointAddress=' + os.environ['REMOTE_STREAM_IP']
                               + ' --/app/livestream/port=' + os.environ.get('LIVESTREAM_PORT','49100'))
     if kind == 'train' and args.deadline:
@@ -146,6 +172,12 @@ def create_env(args):
         if args.num_envs not in (None, 1):
             raise ValueError('low_memory needs num_envs: 1')
         configure_low_memory(cfg)
+    if args.visualize:
+        cfg.viewer.origin_type = 'asset_root'
+        cfg.viewer.asset_name = 'robot'
+        cfg.viewer.env_index = 0
+        cfg.viewer.eye = (0.0, -0.5, 13.0)
+        cfg.viewer.lookat = (0.0, 0.0, 0.0)
     module, name = spec.kwargs['train_cfg_entry_point'].split(':')
     train_cfg = getattr(importlib.import_module(module), name)()
     if args.seed is None:
@@ -154,6 +186,9 @@ def create_env(args):
     cfg.seed = args.seed
     args.device = cfg.sim.device
     native = gym.make(args.task, cfg=cfg).unwrapped
+    if args.visualize:
+        from utils.training import install_navigation_visualization
+        install_navigation_visualization(native, run=args.run_dir)
     args.num_envs = cfg.scene.num_envs
     native.stream_render = bool(getattr(args, 'livestream', 0) > 0)
     train_cfg.seed = args.seed
@@ -173,10 +208,12 @@ def create_env(args):
                      ('action', 'observation', 'reward', 'termination', 'command', 'event', 'curriculum')}
     }, indent=2))
     print(f'[Navigation] Log directory: {run}', flush=True)
+    if hasattr(native, '_navigation_visualization'):
+        native._navigation_visualization.create_hud()
     return native, NavigationVecEnvWrapper(native), train_config, run
 
 
-def load_runner(env, config, run, checkpoint=None):
+def load_runner(env, config, run, checkpoint=None, init_from_basicnav=None):
     from loco_rl.runners import OnPolicyRunner
     import zipfile
     if checkpoint:
@@ -186,6 +223,8 @@ def load_runner(env, config, run, checkpoint=None):
     runner = OnPolicyRunner(env, config, log_dir=str(run), device=env.device)
     if checkpoint:
         runner.load(str(checkpoint.expanduser().resolve()))
+    elif init_from_basicnav:
+        runner.warm_start_from_basicnav(str(init_from_basicnav.expanduser().resolve()))
     return runner
 
 

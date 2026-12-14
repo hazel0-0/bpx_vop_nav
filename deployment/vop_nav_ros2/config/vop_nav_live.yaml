@@ -1,0 +1,49 @@
+vop_nav_v2:
+  ros__parameters:
+    mode: "live"
+    # Must ALSO be explicitly passed or confirmed via scripts/switch_to_vop_nav_live.sh
+    confirm_live: false
+    control_rate_hz: 50.0
+    vop_onnx_path: "/home/wheeltec/vop_nav_ws/models/vop_net_v2.onnx"
+    actor_onnx_path: "/home/wheeltec/vop_nav_ws/models/vop_nav_v2_actor.onnx"
+    manifest_path: "/home/wheeltec/vop_nav_ws/models/model_manifest.json"
+    onnx_threads: 2
+
+    # Live mode STRICTLY requires fresh RealSense depth + Mid-360 LiDAR + FAST-LIO2 odometry
+    depth_topic: "/camera/camera/depth/image_rect_raw"
+    camera_info_topic: "/camera/camera/depth/camera_info"
+    lidar_topic: "/livox/lidar"
+    odom_topic: "/sru/odometry"
+    fallback_odom_topic: ""
+    allow_fallback_odom_in_shadow: false
+    allow_missing_lidar_in_shadow: false
+
+    # Isolated VOP-Nav topics & logs
+    goal_topic: "/vop_nav/goal"
+    status_topic: "/vop_nav/status"
+    shadow_action_topic: "/vop_nav/shadow_action"
+    vop_summary_topic: "/vop_nav/vop_summary"
+    cancel_service: "/vop_nav/cancel"
+    log_jsonl_path: "/home/wheeltec/vop_nav_ws/logs/vop_nav_v2_live.jsonl"
+
+    # Calibrated Mid-360 mount in base_link
+    lidar_pos_in_base: [0.255, 0.0, 0.075]
+    lidar_pitch_deg: 23.0
+    lidar_z_slice_min_m: -0.15
+    lidar_z_slice_max_m: 0.35
+    lidar_self_filter_radius_m: 0.25
+
+    # BPX JointLevelControl settings (requires BPX DevelopingState & SRU/bpx_adapter stopped)
+    robot_ip: "10.21.20.1"
+    robot_state_port: 43897
+    joint_state_port: 43899
+    kp: 30.0
+    kd: 1.0
+    action_clip: 4.0
+    max_joint_step_rad: 0.20
+    soft_start_duration_s: 2.0
+    max_tilt_deg: 45.0
+    goal_tolerance_m: 0.50
+    goal_lease_s: 2.0
+    default_goal_deadline_s: 8.0
+    sdk_to_policy_joint_order: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]

@@ -37,14 +37,14 @@ def main():
         torch.set_num_threads(4)
         configure_scenes(args)
         cases = [(s,l) for s in args.scenarios for l in (args.levels if s == 'Training' else [None])]
-        initial = make_config(args.scenarios[0],args.num_envs,args.device,args.seeds[0],args.vop_checkpoint,args.levels[0])
+        initial = make_config(args.scenarios[0],args.num_envs,args.device,args.seeds[0],args.vop_checkpoint,args.levels[0],task=args.task)
         args.num_envs, args.device = initial.scene.num_envs, initial.sim.device
         save_arguments(args,path)
         records.expected=len(cases)*len(args.seeds)*args.num_envs*args.episodes_per_env
         for scenario, level in cases:
             if stopped or (path/'stop_requested.json').exists(): break
             _set_seed(args.seeds[0])
-            cfg = make_config(scenario,args.num_envs,args.device,args.seeds[0],resolved(args.vop_checkpoint) if args.vop_checkpoint else None,level or 0)
+            cfg = make_config(scenario,args.num_envs,args.device,args.seeds[0],resolved(args.vop_checkpoint) if args.vop_checkpoint else None,level or 0,task=args.task)
             args.num_envs = cfg.scene.num_envs
             records.state('initializing', scenario=scenario, level=level)
             from isaacsim.core.utils.stage import create_new_stage
@@ -86,7 +86,19 @@ def main():
                     if (summary['scenario'],summary['level'])==group:
                         print_table([summary])
             finally:
-                env.close(); env=None
+                if env is not None:
+                    env.close()
+                    env = None
+                wrapper = None
+                model = None
+                import gc
+                gc.collect()
+                from isaaclab.sensors.ray_caster import MultiMeshRayCaster, RayCaster
+                RayCaster.meshes.clear()
+                MultiMeshRayCaster.meshes.clear()
+                MultiMeshRayCaster.mesh_offsets.clear()
+                MultiMeshRayCaster.mesh_views.clear()
+                RayCaster._instance_count = 0
         records.summary()
         complete=len(records.rows)==records.expected and not stopped
         records.state('completed' if complete else 'stopped')

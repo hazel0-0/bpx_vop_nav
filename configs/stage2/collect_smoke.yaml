@@ -1,0 +1,26 @@
+device: cuda:1
+run_dir: null
+name: smoke
+headless: true
+kit_args: ''
+livestream: 0
+checkpoint: null  # Pass a checkpoint from the restored 12-action BasicNav.
+num_envs: 16
+files: 5
+steps_per_file: 48
+seed: 123
+levels:
+- 0
+- 1
+- 2
+- 3
+- 4
+- 6
+- 9
+geometry_check: true
+prepared_dir: null
+horizon: 1.0
+maximum: 4.5
+val_fraction: 0.1
+shard_size: 8192
+label_batch_size: 64

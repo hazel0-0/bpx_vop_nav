@@ -150,16 +150,14 @@ def heading_lidar(block):
     Each historical scan retains its own heading frame, matching raw scan
     history rather than performing an unreported ego-motion compensation.
     """
-    angles = np.arctan2(block['lidar_directions_w'][..., 1], block['lidar_directions_w'][..., 0])
-    heading = yaw(block['robot_root_state_w'][..., 3:7])
-    offset = ((-np.pi - (angles[..., 0] - heading)) % (2 * np.pi)) / (2 * np.pi / 40)
-    coordinate = offset[..., None] + np.arange(40)
-    low = np.floor(coordinate).astype(np.int64)
-    weight = coordinate - low
-    distance = block['lidar_ranges']
-    result = ((1 - weight) * np.take_along_axis(distance, low % 40, -1)
-              + weight * np.take_along_axis(distance, (low + 1) % 40, -1))
-    return result.astype(np.float32)
+    import torch
+    from .scan import heading_scan
+
+    ranges = torch.as_tensor(block['lidar_ranges'].reshape(-1, 40), dtype=torch.float32)
+    directions = torch.as_tensor(block['lidar_directions_w'].reshape(-1, 40, 3), dtype=torch.float32)
+    quaternion = torch.as_tensor(block['robot_root_state_w'][..., 3:7].reshape(-1, 4), dtype=torch.float32)
+    result = heading_scan(ranges, directions, quaternion)
+    return result.reshape(block['lidar_ranges'].shape).cpu().numpy().astype(np.float32)
 
 
 def _compact_geometry(position, velocity, radius, active, horizon, maximum):

@@ -3,11 +3,31 @@ import math
 from pathlib import Path
 
 
-def input_config(control_dt, ranges):
-    return dict(history=5, rays=40, order='oldest_to_current',
-                control_dt_s=control_dt, range_m=list(ranges),
-                lidar='raw geometric ranges resampled to heading bins [-pi,pi)',
-                history_alignment='each scan in its own heading frame; no ego-motion compensation')
+def input_config(control_dt, ranges, history_stride=1, scan_mode='sensor_heading'):
+    if history_stride == 1 and scan_mode == 'sensor_heading':
+        return dict(history=5, rays=40, order='oldest_to_current',
+                    control_dt_s=control_dt, range_m=list(ranges),
+                    lidar='raw geometric ranges resampled to heading bins [-pi,pi)',
+                    history_alignment='each scan in its own heading frame; no ego-motion compensation')
+    if history_stride < 1:
+        raise ValueError('history_stride must be >= 1')
+    if scan_mode not in ('sensor_heading', 'torso_ego_compensated'):
+        raise ValueError(f'unsupported scan_mode: {scan_mode}')
+    return dict(
+        history=5,
+        history_stride=int(history_stride),
+        rays=40,
+        order='oldest_to_current',
+        control_dt_s=control_dt,
+        range_m=list(ranges),
+        scan_mode=scan_mode,
+        lidar=('hit-point torso-centered ranges resampled to heading bins [-pi,pi)'
+               if scan_mode == 'torso_ego_compensated'
+               else 'raw geometric ranges resampled to heading bins [-pi,pi)'),
+        history_alignment=('all 5 strided scans reprojected into current torso heading frame (ego-motion compensated)'
+                           if scan_mode == 'torso_ego_compensated'
+                           else 'each scan in its own heading frame; no ego-motion compensation'),
+    )
 
 
 def label_config(horizon, maximum, radius):
@@ -18,7 +38,9 @@ def label_config(horizon, maximum, radius):
 
 def validate_contract(saved, *, control_dt, ranges, radius, maximum, range_atol=0.):
     inputs, labels = saved['input_config'], saved['label_config']
-    expected = input_config(control_dt, ranges)
+    history_stride = int(inputs.get('history_stride', 1))
+    scan_mode = inputs.get('scan_mode', 'sensor_heading')
+    expected = input_config(control_dt, ranges, history_stride=history_stride, scan_mode=scan_mode)
     if any(inputs.get(k) != v for k, v in expected.items() if k not in ('control_dt_s', 'range_m')):
         raise ValueError('unsupported checkpoint LiDAR input definition')
     if (not math.isclose(inputs['control_dt_s'], control_dt)
@@ -32,6 +54,7 @@ def validate_contract(saved, *, control_dt, ranges, radius, maximum, range_atol=
         matches = math.isclose(actual, value) if isinstance(value, float) else actual == value
         if not matches:
             raise ValueError(f'checkpoint VO label definition differs: {key}')
+    return history_stride, scan_mode
 
 
 @dataclass
@@ -39,6 +62,7 @@ class ModelConfig:
     channels: tuple = (24, 48, 64)
     hidden: int = 256
     maximum: float = 4.5
+    allow_empty: bool = False
 
     def __post_init__(self):
         self.channels = tuple(self.channels)
@@ -55,6 +79,10 @@ class TrainConfig:
     learning_rate: float = 1e-3
     weight_decay: float = 1e-4
     alpha: float = .2
+    unsafe_weight: float = 1.0
+    empty_weight: float = 0.0
+    lr_schedule: str = 'constant'
+    augment_equivariant: bool = False
     seed: int = 123
     workers: int = 2
     num_threads: int = 4
@@ -68,6 +96,12 @@ class TrainConfig:
             raise ValueError('learning_rate must be finite and positive')
         if not math.isfinite(self.weight_decay) or self.weight_decay < 0 or not 0 <= self.alpha <= 1:
             raise ValueError('invalid weight decay or loss weight')
+        if not math.isfinite(self.unsafe_weight) or self.unsafe_weight < 1.0:
+            raise ValueError('unsafe_weight must be >= 1.0')
+        if not math.isfinite(self.empty_weight) or self.empty_weight < 0.0:
+            raise ValueError('empty_weight must be >= 0.0')
+        if self.lr_schedule not in ('constant', 'cosine'):
+            raise ValueError('lr_schedule must be constant or cosine')
 
 
 PROJECT = Path(__file__).resolve().parents[2]
@@ -141,7 +175,14 @@ def parse_config(kind, argv=None):
             directory = dict(collect='stage2/datasets', train_vop='stage2/training',
                              compare='stage2/comparison')[kind]
             stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-            data['run_dir'] = PROJECT / 'logs' / directory / (stamp + ('_' + data['name'] if data['name'] else ''))
+            if kind == 'collect' and os.environ.get('BPX_DATA_ROOT'):
+                data_root = Path(os.environ['BPX_DATA_ROOT']).expanduser()
+                if not data_root.is_absolute():
+                    raise ValueError('BPX_DATA_ROOT must be an absolute path')
+                data_root = data_root.resolve()
+                data['run_dir'] = data_root / (stamp + ('_' + data['name'] if data['name'] else ''))
+            else:
+                data['run_dir'] = PROJECT / 'logs' / directory / (stamp + ('_' + data['name'] if data['name'] else ''))
         for key in ('num_envs', 'epochs', 'batch_size', 'num_threads'):
             if key in data and (type(data[key]) is not int or data[key] <= 0):
                 raise ValueError(f'{key} must be a positive integer')

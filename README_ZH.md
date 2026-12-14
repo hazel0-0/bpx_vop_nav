@@ -29,31 +29,27 @@ VOP-Nav 策略在五种仿真场景中的表现。GIF 保留原速和完整过�
 
 ## 环境准备与服务器选择
 
-先手动准备 Docker 或 Conda 中的 IsaacLab、Isaac Sim、PyTorch 及其他第三方依赖。仿真需要 NVIDIA GPU，以及提供 `MultiMeshRayCasterCfg` 和 `MultiMeshRayCasterCameraCfg` 的 IsaacLab 版本。VOP-Net 离线训练和对比导出不启动 Isaac Sim，需要 PyTorch、NumPy 和 PyYAML；开启 TensorBoard 前需安装对应包。Forest、Office、Square 和 Slow 的播放、评估还需要 Python-RVO2；三个阶段的训练不需要它。
+BPX 训练环境固定使用 Python 3.11、Isaac Sim 5.1.0 和 Isaac Lab 提交 `e0fe79ddbb9f0b5dfae0981e70f99a5e7a40cd79`。在本文档对应的 `haz` 服务器上，Python、uv 环境、活动缓存和 Isaac Lab 源码都放在项目专属 `/scratch/user-runtime/haz/bpx-vop-nav`，确保 uv 可在同一文件系统中复用缓存文件。数据集、日志、checkpoint 和评估结果放在持久路径 `/home/haz/projects/bpx-vop-nav`。不要把其他项目的环境或缓存挂接到本项目。
+
+本机需要安装 `uv` 和 `rsync`，并有上述提交的 Isaac Lab 源码检出。完整部署、环境检查和无窗口仿真 smoke：
 
 ```bash
-source env.sh
-install_env
+./scripts/ops/haz.sh sync
+./scripts/ops/haz.sh install
+./scripts/ops/haz.sh verify
+./scripts/ops/haz.sh smoke
 ```
 
-默认使用本地环境。服务器配置方法见 `scripts/env/servers/README.md`；支持 Docker、Conda 和多服务器切换。重新 source 即可选择其他配置。本地运行示例：
-
-```bash
-export LOCAL_CONDA_ROOT="$HOME/miniconda3"
-export LOCAL_CONDA_ENV="$LOCAL_CONDA_ROOT/envs/isaaclab"
-source env.sh --server local
-install_env
-```
-
-只有 `sync_code` 执行代码同步，包含 YAML，并删除远端代码目录中本地已经移除的文件，保留日志和 checkpoint。启动任务与 `install_env` 都使用所选服务器现有代码。`install_env` 仅使用 `--no-deps` 安装四个项目包的可编辑版本，第三方依赖完全手动准备。
+`sync` 会校验 Isaac Lab 提交和 BPX 运控权重 SHA256，并同步需要的源码。`install` 使用 uv 建立远端 Python 3.11 环境、安装 Isaac Sim/Isaac Lab 及本项目包。`/scratch` 是临时运行空间；Pod 重启后重新运行 `sync`、`install` 和验证命令。数据和 checkpoint 保存在 `/home/haz/projects/bpx-vop-nav`。
 
 ### 安装播放与评估依赖 Python-RVO2
 
-先在实际执行播放、评估的服务器上进入对应 Docker 容器或激活 Conda 环境，再执行下面的命令。使用与任务相同的 Python 解释器；例如 lab 容器若使用 Isaac Sim 自带解释器，将命令中的 `python` 替换为 `/workspace/isaaclab/_isaac_sim/python.sh`。也可先在项目管理终端执行 `enter` 进入所选环境。
+BPX 仿真和 PPO 训练不依赖 RVO2；运行 Forest、Office、Square、Slow 播放或评估时需要它。可从本机进入项目的远端 uv 环境后安装：
 
 ```bash
-python -m pip install "Cython==3.3.1" "cmake<4" setuptools wheel
-python -m pip install --no-deps --no-build-isolation \
+./scripts/ops/haz.sh shell
+uv pip install --python "$VIRTUAL_ENV/bin/python" "Cython==3.3.1" setuptools wheel
+uv pip install --python "$VIRTUAL_ENV/bin/python" --no-deps --no-build-isolation \
   "git+https://github.com/sybrenstuvel/Python-RVO2.git@c2c46ba8d59556aa10faf03479293236efea154d"
 python -c "import rvo2; print('RVO2 is ready')"
 ```

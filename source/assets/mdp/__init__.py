@@ -17,6 +17,7 @@ _TERMS = {
     'airborne': 'rewards',
     'torque_soft_limits': 'rewards',
     'basic_agility': 'rewards',
+    'goal_velocity_agility': 'rewards',
     'basic_failure': 'rewards',
     'heading_target': 'rewards',
     'stand_at_goal': 'rewards',

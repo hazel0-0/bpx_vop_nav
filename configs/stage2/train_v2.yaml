@@ -1,0 +1,25 @@
+device: cuda:0
+run_dir: /home/haz/projects/bpx-vop-nav/logs/stage2/training/20261208_bpx_joint6000_vop50_v2
+name: bpx-joint6000-vop50-v2
+headless: true
+kit_args: ''
+livestream: 0
+dataset: /home/haz/projects/bpx-vop-nav/logs/stage2/datasets/20261208_bpx_joint6000_v2/prepared
+epochs: 50
+batch_size: 1024
+learning_rate: 0.001
+weight_decay: 0.0003
+alpha: 0.2
+unsafe_weight: 4.0
+empty_weight: 0.5
+lr_schedule: cosine
+allow_empty: true
+seed: 20261208
+workers: 2
+num_threads: 4
+tensorboard: true
+channels:
+- 24
+- 48
+- 64
+hidden: 256

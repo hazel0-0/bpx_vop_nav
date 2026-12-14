@@ -68,16 +68,28 @@ class VOPNet(nn.Module):
         super().__init__()
         self.config = config or ModelConfig()
         a, b, c = self.config.channels
+        out_dim = 1080 if self.config.allow_empty else 720
         self.preprocessing = LidarPreprocessing()
         self.backbone = nn.Sequential(AngularConv(3, a, 3, bias=False), nn.GroupNorm(1, a), nn.Hardswish(),
                                       MobileBlock(a, b), MobileBlock(b, c))
         self.attention = OrthogonalAttention(c)
         self.decoder = nn.Sequential(nn.Linear(c * 40, self.config.hidden), nn.Hardswish(),
-                                     nn.Linear(self.config.hidden, 720))
+                                     nn.Linear(self.config.hidden, out_dim))
 
-    def forward(self, history):
+    def forward_with_logits(self, history):
         x = self.attention(self.backbone(self.preprocessing(history)))
-        raw = self.decoder(x.mean(-2).flatten(1)).reshape(-1, 360, 2)
+        if not self.config.allow_empty:
+            raw = self.decoder(x.mean(-2).flatten(1)).reshape(-1, 360, 2)
+            minimum = raw[..., 0].sigmoid() * self.config.maximum
+            maximum = minimum + (self.config.maximum - minimum) * raw[..., 1].sigmoid()
+            return torch.stack((minimum, maximum), -1), None
+        raw = self.decoder(x.mean(-2).flatten(1)).reshape(-1, 360, 3)
         minimum = raw[..., 0].sigmoid() * self.config.maximum
         maximum = minimum + (self.config.maximum - minimum) * raw[..., 1].sigmoid()
-        return torch.stack((minimum, maximum), -1)
+        return torch.stack((minimum, maximum), -1), raw[..., 2]
+
+    def forward(self, history):
+        intervals, nonempty_logit = self.forward_with_logits(history)
+        if nonempty_logit is None:
+            return intervals
+        return torch.where(nonempty_logit[..., None] >= 0.0, intervals, torch.zeros_like(intervals))

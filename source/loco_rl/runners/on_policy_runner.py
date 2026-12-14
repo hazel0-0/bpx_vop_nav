@@ -250,6 +250,32 @@ class OnPolicyRunner:
         self.current_learning_iteration = loaded_dict['iter']
         return loaded_dict['infos']
 
+    def warm_start_from_basicnav(self, path):
+        """Copy compatible perception, fusion, decoder, and std weights from BasicNav into VOP-Nav."""
+        loaded_dict = torch.load(path, map_location=self.device, weights_only=False)
+        src = loaded_dict['model_state_dict']
+        dst = self.alg.actor_critic.state_dict()
+        copied = []
+        with torch.no_grad():
+            for key, dst_val in dst.items():
+                if key not in src:
+                    continue
+                src_val = src[key].to(self.device)
+                if src_val.shape == dst_val.shape:
+                    dst[key].copy_(src_val)
+                    copied.append(key)
+                elif key.endswith('.fusion.0.weight') and src_val.ndim == 2 and dst_val.ndim == 2:
+                    # BasicNav fusion input: [state(46), lidar(F), depth(F)]
+                    # VOP-Nav  fusion input: [state(46), lin_vel(3), lidar(F), depth(F), vop(F)]
+                    feat_w = (src_val.shape[1] - 46) // 2
+                    if dst_val.shape[0] == src_val.shape[0] and dst_val.shape[1] == 49 + 3 * feat_w:
+                        dst[key].mul_(0.05)  # keep new lin_vel/vop columns small at init
+                        dst[key][:, :46].copy_(src_val[:, :46])
+                        dst[key][:, 49:49 + 2 * feat_w].copy_(src_val[:, 46:46 + 2 * feat_w])
+                        copied.append(key + '(partial)')
+            self.alg.actor_critic.load_state_dict(dst)
+        print(f'[Navigation] Warm-started {len(copied)} parameter tensors from BasicNav: {path}', flush=True)
+
 
     def get_inference_policy(self, device=None):
         self.alg.actor_critic.eval() # switch to evaluation mode (dropout for example)

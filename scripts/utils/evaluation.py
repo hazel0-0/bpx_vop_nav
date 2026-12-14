@@ -50,9 +50,11 @@ def load_policy(args, wrapper):
     expected = 'VOPNavActorCritic' if args.vop_checkpoint else 'BasicNavActorCritic'
     if name != expected:
         raise ValueError(f'Checkpoint policy is {name}; selected configuration expects {expected}')
-    model = classes[name](wrapper.num_obs, wrapper.num_privileged_obs, 12,
+    model = classes[name](wrapper.num_obs, wrapper.num_privileged_obs, wrapper.num_actions,
                               **config['policy']).to(wrapper.device)
     saved = torch.load(checkpoint, map_location=wrapper.device, weights_only=False)
+    if args.vop_checkpoint and saved.get('vop_metadata') != wrapper.env.get_vop().metadata:
+        raise ValueError('Navigation checkpoint VOP-Net hash/contract does not match the loaded frozen model')
     model.load_state_dict(saved['model_state_dict'])
     model.eval().requires_grad_(False)
     return model
@@ -115,10 +117,17 @@ class RunRecords:
         from envs.go2.evaluation.layouts import ASSUMPTIONS, SCENARIOS
         key = f'{env.cfg.evaluation_scenario}:{env.cfg.evaluation_level}'
         self.environments[key] = env.cfg.to_dict()
+        if not hasattr(self, 'physics_properties'):
+            self.physics_properties = {}
+        view = env.scene['robot'].root_physx_view
+        self.physics_properties[key] = dict(masses=view.get_masses().cpu().tolist(),
+            inertias=view.get_inertias().cpu().tolist(),
+            materials=view.get_material_properties().cpu().tolist())
         data = dict(checkpoint_sha256=file_sha256(resolved(args.checkpoint)),
                     vop_sha256=file_sha256(resolved(args.vop_checkpoint)) if args.vop_checkpoint else None,
                     assumptions=ASSUMPTIONS, scenarios=SCENARIOS,
                     environments=self.environments,
+                    physics_properties=self.physics_properties,
                     metrics_version=2, metric_sampling_s=env.step_dt, primary_success='first_outcome == success; distance < 0.5m',
                     event_priority=list(OUTCOMES.values())[2:]+['success'],
                     collision='0.35m circular body footprint; geometric overlap; may precede physical contact',
@@ -162,7 +171,8 @@ def print_table(summaries):
 def play(args, app):
     from datetime import datetime
     import torch
-    from envs.go2.evaluation.environment import EvaluationEnv, make_config
+    from envs.go2.evaluation.environment import make_config
+    from envs.go2.evaluation.playback import PlayEnv
     from loco_rl.env.wrapper import NavigationVecEnvWrapper
     from .navigation import _set_seed, save_arguments
     preflight(args.scenario != 'Training', args.memory_reserve_gib)
@@ -177,11 +187,22 @@ def play(args, app):
         seed = args.seed if args.seed is not None else 123
         _set_seed(seed)
         cfg=make_config(args.scenario,args.num_envs,args.device,seed,resolved(args.vop_checkpoint) if args.vop_checkpoint else None,args.level,task=args.task)
+        # Show both endpoints and keep the view stable as the robot resets.
+        cfg.viewer.origin_type = 'env'
+        cfg.viewer.env_index = 0
+        cfg.viewer.eye = (0.0, -0.5, 13.0)
+        cfg.viewer.lookat = (0.0, 0.0, 0.0)
         args.num_envs, args.device, args.seed = cfg.scene.num_envs, cfg.sim.device, seed
         save_arguments(args,path)
-        env=EvaluationEnv(cfg); env.stream_render=bool(args.livestream>0)
+        env=PlayEnv(cfg); env.stream_render=bool(args.livestream>0)
         wrapper=NavigationVecEnvWrapper(env)
         env.prepare(args.seed,args.level); wrapper.reset(); env.rows.clear(); env.record_episodes=True
+        if not args.headless or args.livestream > 0:
+            origin = env.scene.env_origins[cfg.viewer.env_index].tolist()
+            env.sim.set_camera_view(eye=tuple(a+b for a,b in zip(origin,cfg.viewer.eye)),
+                                    target=tuple(a+b for a,b in zip(origin,cfg.viewer.lookat)))
+            env.create_play_hud()
+            env.update_play_hud()
         model=load_policy(args,wrapper); records.metadata(args,env,model)
         step=0
         records.groups[(args.scenario,args.level if args.scenario=='Training' else None)]=False
@@ -195,6 +216,7 @@ def play(args, app):
                                seed=args.seed)
                     records.append(row)
                 env.rows.clear(); step+=1
+                if step % 25 == 0 or rows: env.update_play_hud()
                 if step%100==0: records.state('running',steps=step,scenario=args.scenario)
                 if rows:
                     print(f'[PLAY] completed={len(records.rows)} first_success={sum(r["success"] for r in records.rows)}/{len(records.rows)}',flush=True)

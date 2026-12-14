@@ -24,3 +24,5 @@ maximum: 4.5
 val_fraction: 0.1
 shard_size: 8192
 label_batch_size: 64
+history_stride: 1
+scan_mode: sensor_heading

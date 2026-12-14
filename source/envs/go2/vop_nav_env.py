@@ -13,11 +13,19 @@ class VOPNavigationEnv(Go2NavigationEnv):
                                         self.device, self.step_dt)
         sensor = self.scene['lidar']
         hit = sensor.data.ray_hits_w  # materialize the current lazy sensor buffers
-        ranges = torch.nan_to_num((hit-sensor._ray_starts_w).norm(dim=-1),
-                                   nan=6., posinf=6.).clamp(.12, 6.)
-        scan = heading_scan(ranges, sensor._ray_directions_w,
-                            self.scene['robot'].data.root_quat_w)
-        self.online_vop.update(scan, self._sim_step_counter)
+        raw_dist = (hit - sensor._ray_starts_w).norm(dim=-1)
+        hit_valid = torch.isfinite(hit).all(dim=-1) & (raw_dist <= 6.)
+        ranges = torch.nan_to_num(raw_dist, nan=6., posinf=6.).clamp(.12, 6.)
+        robot = self.scene['robot'].data
+        self.online_vop.update_from_sensor(
+            ranges,
+            hit_valid,
+            sensor._ray_starts_w[..., :2],
+            sensor._ray_directions_w,
+            robot.root_pos_w[:, :2],
+            robot.root_quat_w,
+            self._sim_step_counter,
+        )
         return self.online_vop
 
     def _reset_idx(self, env_ids):

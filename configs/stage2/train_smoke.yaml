@@ -1,0 +1,21 @@
+device: cuda:0
+run_dir: null
+name: smoke
+headless: true
+kit_args: ''
+livestream: 0
+dataset: /home/haz/projects/bpx-vop-nav/data/datasets/20261126_190440_192775_collect-horizontal-projected/prepared
+epochs: 2
+batch_size: 512
+learning_rate: 0.001
+weight_decay: 0.0001
+alpha: 0.2
+seed: 123
+workers: 0
+num_threads: 4
+tensorboard: false
+channels:
+- 24
+- 48
+- 64
+hidden: 256

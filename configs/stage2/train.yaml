@@ -10,6 +10,11 @@ batch_size: 1024
 learning_rate: 0.001
 weight_decay: 0.0001
 alpha: 0.2
+unsafe_weight: 1.0
+empty_weight: 0.0
+lr_schedule: constant
+augment_equivariant: false
+allow_empty: false
 seed: 123
 workers: 2
 num_threads: 4

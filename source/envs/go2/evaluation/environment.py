@@ -8,7 +8,8 @@ from envs.go2.vop_nav_env import VOPNavigationEnv
 from envs.go2.vop_nav_env_cfg import VOPNavEnvCfg
 from envs.go2.nav_env_cfg import SceneCfg, Go2EnvCfg
 from .layouts import SCENARIOS, obstacle_specs
-from .scene import clearance, outside, reset_scene, episode_seed
+from .scene import (clearance, obstacle_collision, outside, reset_scene, episode_seed,
+                    advance_training_obstacles)
 
 
 def probe(env):
@@ -50,6 +51,7 @@ def make_config(scenario, num_envs, device, seed, vop_checkpoint, level=9, task=
     cfg.observations.policy.enable_corruption = False
     cfg.curriculum.navigation = None
     cfg.events.push_robot = None
+    cfg.terminations.obstacle_collision = DoneTerm(func=obstacle_collision)
     cfg.terminations.outside = DoneTerm(func=outside)
     cfg.terminations.evaluation_probe = DoneTerm(func=probe)  # after tilted/base_contact
     cfg.scene.terrain.terrain_generator.seed = seed
@@ -69,6 +71,21 @@ def make_config(scenario, num_envs, device, seed, vop_checkpoint, level=9, task=
 
 
 class EvaluationEnv(VOPNavigationEnv):
+    def get_vop(self):
+        if hasattr(self, 'online_vop'):
+            return super().get_vop()
+        # Model construction initializes Torch layers before loading their saved state.
+        # Keep that RNG use from changing the simulator's randomized body properties.
+        devices = [torch.device(self.device).index or 0] if str(self.device).startswith('cuda') else []
+        with torch.random.fork_rng(devices=devices):
+            return super().get_vop()
+
+    def _advance_obstacles(self, dt):
+        if self.cfg.evaluation_scenario == 'Training':
+            advance_training_obstacles(self, dt)
+        else:
+            self.obstacle_scene_state.advance(dt)
+
     def __init__(self, cfg, **kwargs):
         # Managers may probe terms during construction; buffers must exist beforehand.
         self.rows = []
@@ -140,10 +157,17 @@ class EvaluationEnv(VOPNavigationEnv):
                     goal.target_pos_w[ids, 0] += torch.empty(1, device=self.device).uniform_(4.5, 4.6)
                     goal.target_pos_w[ids, 1] += torch.empty(1, device=self.device).uniform_(-width/2+.8, width/2-.8)
                     goal._update_command()
+                self._after_episode_reset(ids)
             state = self.obstacle_scene_state
             initial = dict(robot=(self.scene['robot'].data.root_pos_w[i] - self.scene.env_origins[i]).tolist(),
                            goal=(self.command_manager.get_term('goal').target_pos_w[i] - self.scene.env_origins[i]).tolist(),
                            terrain_level=level, terrain_type=int(terrain.terrain_types[i]))
+            robot = self.scene['robot'].data
+            initial.update(robot_quaternion=robot.root_quat_w[i].tolist(),
+                           robot_velocity=robot.root_state_w[i, 7:].tolist(),
+                           joint_position=robot.joint_pos[i].tolist(),
+                           joint_velocity=robot.joint_vel[i].tolist(),
+                           remaining_time=float(self.command_manager.get_term('goal').remaining_time[i]))
             layout_data = dict(positions=state.positions[i].tolist(), active=state.active[i].tolist(),
                                velocities=state.velocities[i].tolist())
             if self.cfg.evaluation_scenario != 'Training':
@@ -151,4 +175,7 @@ class EvaluationEnv(VOPNavigationEnv):
             initial['layout_sha256'] = hashlib.sha256(json.dumps(layout_data,sort_keys=True).encode()).hexdigest()
             self.initial_states[i] = initial
             self.episode_indices[i] += 1
+
+    def _after_episode_reset(self, env_ids):
+        """Optional playback setup inside the episode RNG, before recording its state."""
 

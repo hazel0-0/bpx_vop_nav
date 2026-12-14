@@ -31,8 +31,10 @@ def format_training_progress(epoch, epochs, phase, completed, total, metrics, *,
         for label, key in (('loss', 'loss'), ('IoU', 'iou'), ('MSE', 'mse'),
                            ('boundary MAE (m/s)', 'boundary_mae_mps'),
                            ('unsafe length (m/s)', 'unsafe_length_mps'),
-                           ('missed safe length (m/s)', 'missed_safe_length_mps')):
-            add(f'{split.capitalize()} {label}', f'{values[key]:.6f}')
+                           ('missed safe length (m/s)', 'missed_safe_length_mps'),
+                           ('empty recall', 'empty_recall')):
+            if key in values:
+                add(f'{split.capitalize()} {label}', f'{values[key]:.6f}')
         add(f'{split.capitalize()} samples', f"{values['samples']:,}")
     if best is not None:
         add('Best validation loss', f'{best:.6f}')

@@ -14,9 +14,21 @@ import traceback
 from ..config import parse_config, save_config
 
 
+def read_progress(path):
+    """Progress is advisory; replacement can briefly hide it on object storage."""
+    try:
+        return json.loads(path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
 def validate_arguments(args):
-    if args.num_envs < 2 or min(args.files, args.steps_per_file) <= 0 or args.files * args.steps_per_file < 5:
-        raise ValueError('Need at least 2 environments and 5 steps per environment. files and steps_per_file must each be > 0')
+    history_stride = int(getattr(args, 'history_stride', 1))
+    min_steps = 1 + 4 * history_stride
+    if history_stride < 1:
+        raise ValueError('history_stride must be >= 1')
+    if args.num_envs < 2 or min(args.files, args.steps_per_file) <= 0 or args.files * args.steps_per_file < min_steps:
+        raise ValueError(f'Need at least 2 environments and {min_steps} steps per environment. files and steps_per_file must each be > 0')
     if args.seed < 0 or min(args.shard_size, args.label_batch_size) <= 0:
         raise ValueError('seed must be >= 0. shard_size and label_batch_size must be integers > 0')
     if not (math.isfinite(args.horizon) and args.horizon > 0 and math.isfinite(args.maximum) and args.maximum > 0):
@@ -109,14 +121,14 @@ def run_pipeline(args, raw_command):
                 except subprocess.TimeoutExpired:
                     if not stopping and (run / 'stop_requested.json').exists():
                         request_stop(signal.SIGTERM, None)
-                    child_state = raw / 'state.json'
-                    if child_state.exists():
-                        state('collecting', collection=json.loads(child_state.read_text()))
+                    child_state = read_progress(raw / 'state.json')
+                    if child_state is not None:
+                        state('collecting', collection=child_state)
                     continue
                 break
-            child_state = raw / 'state.json'
-            if child_state.exists():
-                state('collecting', collection=json.loads(child_state.read_text()))
+            child_state = read_progress(raw / 'state.json')
+            if child_state is not None:
+                state('collecting', collection=child_state)
             check_stop()
             if code:
                 raise RuntimeError(f'Raw collection exited with code {code}; preparation was not started')
@@ -132,7 +144,10 @@ def run_pipeline(args, raw_command):
             torch.set_num_threads(4)
             info = prepare_dataset(raw, prepared, horizon=args.horizon, maximum=args.maximum,
                 val_fraction=args.val_fraction, seed=args.seed, shard_size=args.shard_size,
-                label_batch_size=args.label_batch_size, device=args.device, check_stop=check_stop,
+                label_batch_size=args.label_batch_size, device=args.device,
+                history_stride=int(getattr(args, 'history_stride', 1)),
+                scan_mode=getattr(args, 'scan_mode', 'sensor_heading'),
+                check_stop=check_stop,
                 on_progress=lambda progress: state('preparing', preparation=progress))
             state('completed', samples=info['samples'])
             print(f'COLLECT COMPLETE: training dataset {prepared}', flush=True)
